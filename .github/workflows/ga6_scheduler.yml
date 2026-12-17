@@ -8,7 +8,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 # Replace with your actual GA6 assignment page URL before running
-GA6_URL = "GA_06_URL"
+GA6_URL = "https://exam.sanand.workers.dev/tds-2026-09-ga6"
 
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=False)
