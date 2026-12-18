@@ -543,6 +543,8 @@ def main():
     state_path = restore_session()
     skip_deterministic = False
     submitted_payloads: set[str] = set()
+    last_snapshot = 0.0
+    last_reload = time.time()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -576,6 +578,23 @@ def main():
                 skip_deterministic = False
                 submitted_payloads.clear()
                 print(f"[{time.strftime('%H:%M:%S')}] Closed. Sleeping {POLL_SECONDS}s...")
+                if time.time() - last_snapshot > 600:
+                    last_snapshot = time.time()
+                    i = body.find("No chart currently available")
+                    print("SNAPSHOT:", body[max(0, i - 200): i + 900].replace("\n", " | "), flush=True)
+                    try:
+                        links = page.eval_on_selector_all(
+                            "a[href]", "els => els.map(e => (e.innerText||'').trim().slice(0,40) + ' -> ' + e.getAttribute('href'))"
+                        )
+                        for ln in links[:25]:
+                            mask_in_logs(ln.split(' -> ')[-1])
+                        print("LINKS:", [l.split(' -> ')[0] for l in links[:25]], flush=True)
+                    except Exception as exc:
+                        print("LINKS error", type(exc).__name__)
+                if time.time() - last_reload > 300:
+                    last_reload = time.time()
+                    print("Hard reload to avoid stale page.", flush=True)
+                    page.goto(GA6_URL, wait_until="networkidle")
                 time.sleep(POLL_SECONDS)
                 continue
 
