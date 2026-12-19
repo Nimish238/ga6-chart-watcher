@@ -8,6 +8,8 @@ import json
 import os
 import re
 import subprocess
+import urllib.error
+import urllib.request
 import sys
 import time
 from pathlib import Path
@@ -441,7 +443,7 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
     best_non_contiguous = None
 
     for prov in providers:
-        client = OpenAI(base_url=prov["base_url"], api_key=prov["api_key"], timeout=35.0)
+        client = OpenAI(base_url=prov["base_url"], api_key=prov["api_key"], timeout=25.0, max_retries=0)
         attempts = [
             (prov["vision"] and bool(screenshot_b64), prov["extra"]),
             (False, {}),
@@ -498,14 +500,34 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
     raise last_err or RuntimeError("All LLM providers failed.")
 
 
+def gh_api(method: str, path: str, body: dict | None = None, retries: int = 6):
+    url = f"https://api.github.com{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "Authorization": f"Bearer {GH_PAT}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "ga6-chart-watcher",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode() or "null")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            last = e
+            if e.code < 500 and e.code not in (403, 409, 429):
+                raise
+        except Exception as e:
+            last = e
+        print(f"GitHub API {method} retry {attempt + 1} ({type(last).__name__})", flush=True)
+        time.sleep(min(3 * (attempt + 1), 15))
+    raise last
+
+
 def push_to_public_repo(report: dict) -> str:
-    repo_dir = Path("/tmp/public_repo")
-    if repo_dir.exists():
-        subprocess.run(["rm", "-rf", str(repo_dir)], check=True)
-
-    remote_url = f"https://x-access-token:{GH_PAT}@github.com/{PUBLIC_REPO}.git"
-    subprocess.run(["git", "clone", remote_url, str(repo_dir)], check=True)
-
     files = {
         "report.json": json.dumps(report, indent=2) + "\n",
         "README.md": f"# GA6 Night Chart Report\n\n- Assignment: `{report['assignment']}`\n- Dates: `{len(report['values'])}`\n",
@@ -513,29 +535,39 @@ def push_to_public_repo(report: dict) -> str:
             "Headless Playwright + deterministic/multimodal LLM cloud agent (GitHub Actions):\n"
             "1. Polled GA6 every 25s using authenticated browser storage state.\n"
             "2. Captured network payloads, D3/ECharts/Chart.js/Plotly/Highcharts/SVG DOM, hover tooltips, and in-memory chart screenshot.\n"
-            "3. Extracted and schema-validated whole-dollar integers per date code with multi-provider fallback, then pushed an atomic commit.\n"
+            "3. Extracted and schema-validated whole-dollar integers per date code with multi-provider fallback, then pushed via the GitHub API.\n"
         ),
     }
-
     for fname, content in files.items():
         for pat in FORBIDDEN_PATTERNS:
             if re.search(pat, content, re.IGNORECASE):
                 raise RuntimeError(f"Blocked push: sensitive pattern {pat} in {fname}")
-        (repo_dir / fname).write_text(content, encoding="utf-8")
 
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=repo_dir, text=True).strip()
+    commit_sha = None
+    for fname, content in files.items():
+        existing = gh_api("GET", f"/repos/{PUBLIC_REPO}/contents/{fname}")
+        sha = None
+        if existing and isinstance(existing, dict):
+            sha = existing.get("sha")
+            try:
+                if base64.b64decode(existing.get("content", "")).decode("utf-8") == content:
+                    continue
+            except Exception:
+                pass
+        body = {
+            "message": f"Publish report for {report['assignment']}",
+            "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+        }
+        if sha:
+            body["sha"] = sha
+        res = gh_api("PUT", f"/repos/{PUBLIC_REPO}/contents/{fname}", body)
+        commit_sha = res["commit"]["sha"]
 
-    git("config", "user.name", "ga6-chart-watcher")
-    git("config", "user.email", "actions@users.noreply.github.com")
-    git("add", "report.json", "README.md", "extract.txt")
-    if git("status", "--porcelain"):
-        git("commit", "-m", f"Publish report for {report['assignment']}")
-        git("push", "origin", "HEAD")
-    else:
+    if commit_sha is None:
+        latest = gh_api("GET", f"/repos/{PUBLIC_REPO}/commits?per_page=1")
+        commit_sha = latest[0]["sha"]
         print("Report unchanged from latest commit; reusing existing permalink.")
-    sha = git("rev-parse", "HEAD")
-    return f"https://github.com/{PUBLIC_REPO}/blob/{sha}/report.json"
+    return f"https://github.com/{PUBLIC_REPO}/blob/{commit_sha}/report.json"
 
 
 def main():
@@ -555,7 +587,7 @@ def main():
         while time.time() - start < MAX_RUNTIME_SECONDS:
             if "accounts.google.com" in page.url:
                 print("ERROR: Session expired and redirected to Google Sign-In.")
-                sys.exit(1)
+                sys.exit(43)
 
             try:
                 refresh_btn = page.get_by_role("button", name=re.compile("Refresh status", re.I))
@@ -649,6 +681,15 @@ def main():
                     "js_dump": probe_chart_js(chart_page),
                     "tooltips": hover_sweep_chart(chart_page),
                 }
+                _j = bundle["js_dump"]
+                print("BUNDLE:", {
+                    "network": [(n["url_path"].rsplit("/", 1)[-1][:40], len(n["body"])) for n in network_payloads][:8],
+                    "d3": len(_j.get("d3Data", [])), "chartjs": len(_j.get("chartjs", [])),
+                    "plotly": len(_j.get("plotly", [])), "echarts": len(_j.get("echarts", [])),
+                    "highcharts": len(_j.get("highcharts", [])), "svgLabels": len(_j.get("svgLabels", [])),
+                    "tooltips": len(bundle["tooltips"]), "jsonScripts": len(_j.get("jsonScripts", [])),
+                    "body": _j.get("bodyText", "")[:300].replace("\n", " | "),
+                }, flush=True)
             except Exception as exc:
                 print(f"Chart page scrape error ({type(exc).__name__}). Retrying in 10s...")
                 time.sleep(10)
@@ -686,12 +727,27 @@ def main():
                     time.sleep(15)
                 continue
 
-            permalink = push_to_public_repo(report)
+            try:
+                permalink = push_to_public_repo(report)
+            except Exception as exc:
+                print(f"Publish failed ({type(exc).__name__}). Retrying in 10s...", flush=True)
+                time.sleep(10)
+                continue
             submitted_payloads.add(payload_sig)
-            print(f"Published: {permalink}")
+            print(f"Published ({len(report['values'])} dates): {report['values']}", flush=True)
 
-            page.locator("input[type='url'], input[type='text']").last.fill(permalink)
-            page.get_by_role("button", name=re.compile("Submit and grade", re.I)).first.click()
+            try:
+                page.locator("input[type='url'], input[type='text']").last.fill(permalink)
+                btn = page.get_by_role("button", name=re.compile(r"submit|grade", re.I))
+                if btn.count() == 0:
+                    btn = page.get_by_role("button", name=re.compile(r"^check$", re.I))
+                print(f"Submitting via button: {btn.first.inner_text()!r}", flush=True)
+                btn.first.click()
+            except Exception as exc:
+                print(f"Submit step failed ({type(exc).__name__}: {str(exc)[:200]}). Will retry.", flush=True)
+                submitted_payloads.discard(payload_sig)
+                time.sleep(10)
+                continue
 
             for _ in range(3):
                 page.wait_for_timeout(5000)
