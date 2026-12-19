@@ -38,11 +38,13 @@ jobs:
           echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
           exit $CODE
 
-      - name: Chain next 5-hour run if window hasn't opened yet
-        if: steps.agent.outputs.exit_code == '42'
+      - name: Chain next run (after 5h slice, or after a crash)
+        if: steps.agent.outputs.exit_code != '0' && steps.agent.outputs.exit_code != '43'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run ga6_scheduler.yml --repo "$GITHUB_REPOSITORY"
+        run: |
+          if [ "${{ steps.agent.outputs.exit_code }}" != "42" ]; then sleep 90; fi
+          gh workflow run ga6_scheduler.yml --repo "$GITHUB_REPOSITORY"
 
       - name: Notify via GitHub Issue when solved
         if: steps.agent.outputs.exit_code == '0'
